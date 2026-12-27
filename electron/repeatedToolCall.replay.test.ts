@@ -13,7 +13,7 @@ type ReplayPart = {
  * GitHub issue #547 reports one 610-call Bash turn. The issue publishes the
  * count and representative command families, but not the private raw parts
  * payload. This keeps a deterministic replay of that public incident shape,
- * including drifting inputs and changing line targets, without copying any
+ * including drifting inputs and repeated status results, without copying any
  * user data into the repository.
  */
 function reported547Replay(): ReplayPart[] {

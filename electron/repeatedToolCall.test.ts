@@ -52,14 +52,38 @@ describe('createRepeatedToolCallGuard (Discord: Jerry)', () => {
         expect(h.check(mixed)).toBeNull();
     });
 
-    it('stops a same-tool loop when the input keeps changing', () => {
+    it('leaves a same-tool workflow with changing results alone', () => {
         const g = createRepeatedToolCallGuard();
-        for (let i = 0; i < SAME_TOOL_CALL_MAX - 1; i++) {
+        for (let i = 0; i < SAME_TOOL_CALL_MAX * 2; i++) {
             expect(g.check([bash(`drift-${i}`, `echo ${i}`, `result ${i}`)])).toBeNull();
         }
-        const err = g.check([bash('drift-last', 'echo final', 'result final')]);
+    });
+
+    it('stops a same-tool loop when inputs drift but results repeat', () => {
+        const g = createRepeatedToolCallGuard();
+        for (let i = 0; i < SAME_TOOL_CALL_MAX - 1; i++) {
+            expect(g.check([bash(`stable-${i}`, `echo ${i}`, `same ${i % 5}`)])).toBeNull();
+        }
+        const err = g.check([bash('stable-last', 'echo final', 'same 0')]);
         expect(err?.name).toBe('RepeatedToolCallError');
         expect(err?.message).toContain('making Bash calls without making progress');
+    });
+
+    it('allows a long Read exploration when each result is different', () => {
+        const g = createRepeatedToolCallGuard();
+        for (let i = 0; i < SAME_TOOL_CALL_MAX * 2; i++) {
+            expect(
+                g.check([
+                    {
+                        type: 'tool-Read',
+                        toolCallId: `read-${i}`,
+                        state: 'output-available',
+                        input: { path: `file-${i}.ts` },
+                        output: { content: `content ${i}` },
+                    },
+                ])
+            ).toBeNull();
+        }
     });
 
     it('resets the same-tool budget after another tool finishes', () => {

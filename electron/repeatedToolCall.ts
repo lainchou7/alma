@@ -7,6 +7,8 @@
 // One guard spans the whole turn, auto-continue included.
 // Mirrors server-go/internal/turns/repeatcall.go.
 
+import { createHash } from 'node:crypto';
+
 export const REPEATED_CALL_MAX = 20;
 
 // A model can avoid the exact-call guard by changing a command or its
@@ -14,6 +16,10 @@ export const REPEATED_CALL_MAX = 20;
 // multi-step task, while still stopping a turn that spends an entire budget
 // on one tool without making progress.
 export const SAME_TOOL_CALL_MAX = 100;
+// The hard backstop needs repeated-result evidence too. This lets a normal
+// exploration read many distinct files without stopping only because it used
+// one tool for a long time.
+export const SAME_TOOL_REPEATED_RESULT_MIN = 64;
 
 // A short cycle such as Bash -> Read -> Bash -> Read can evade the exact-call
 // guard. Exact cycles are strong evidence after three repetitions. When the
@@ -71,7 +77,11 @@ function keyOf(p: PartLike): string {
     return `${toolOf(p)}\0${JSON.stringify(p.input ?? null)}\0${resultKeyOf(p)}`;
 }
 
-type FinishedCall = { tool: string; key: string; result: string };
+type FinishedCall = { tool: string; keyHash: string; resultHash: string };
+
+function hashKey(value: string): string {
+    return createHash('sha256').update(value).digest('hex');
+}
 
 function hasDistinctTools(calls: readonly FinishedCall[]): boolean {
     return new Set(calls.map(call => call.tool)).size > 1;
@@ -91,7 +101,7 @@ function hasCrossToolCycle(calls: readonly FinishedCall[]): boolean {
                 for (let offset = 0; offset < period; offset++) {
                     const current = calls[start + repetition * period + offset];
                     const expected = base[offset];
-                    if (current.tool !== expected.tool || (exact ? current.key !== expected.key : current.result !== expected.result)) {
+                    if (current.tool !== expected.tool || (exact ? current.keyHash !== expected.keyHash : current.resultHash !== expected.resultHash)) {
                         matches = false;
                         break;
                     }
@@ -111,6 +121,8 @@ export function createRepeatedToolCallGuard(): { check(parts: readonly unknown[]
     let run = 0;
     let lastTool = '';
     let sameToolRun = 0;
+    let sameToolResultHashes = new Set<string>();
+    let sameToolRepeatedResults = 0;
     return {
         check(parts) {
             if (!parts) return null;
@@ -121,20 +133,30 @@ export function createRepeatedToolCallGuard(): { check(parts: readonly unknown[]
                 seen.add(p.toolCallId);
                 const key = keyOf(p);
                 const tool = toolOf(p);
-                finishedCalls.push({ tool, key, result: resultKeyOf(p) });
+                const result = resultKeyOf(p);
+                const keyHash = hashKey(key);
+                const resultHash = hashKey(result);
+                finishedCalls.push({ tool, keyHash, resultHash });
                 if (finishedCalls.length > CROSS_TOOL_HISTORY_MAX) finishedCalls.shift();
                 if (key === last) run++;
                 else {
                     last = key;
                     run = 1;
                 }
-                if (tool === lastTool) sameToolRun++;
-                else {
+                if (tool === lastTool) {
+                    sameToolRun++;
+                    if (sameToolResultHashes.has(resultHash)) sameToolRepeatedResults++;
+                    else sameToolResultHashes.add(resultHash);
+                } else {
                     lastTool = tool;
                     sameToolRun = 1;
+                    sameToolResultHashes = new Set([resultHash]);
+                    sameToolRepeatedResults = 0;
                 }
                 if (run >= REPEATED_CALL_MAX) return new RepeatedToolCallError(toolOf(p));
-                if (sameToolRun >= SAME_TOOL_CALL_MAX) return new RepeatedToolCallError(tool, 'same-tool');
+                if (sameToolRun >= SAME_TOOL_CALL_MAX && sameToolRepeatedResults >= SAME_TOOL_REPEATED_RESULT_MIN) {
+                    return new RepeatedToolCallError(tool, 'same-tool');
+                }
                 if (hasCrossToolCycle(finishedCalls)) return new RepeatedToolCallError(tool, 'cross-tool');
             }
             return null;

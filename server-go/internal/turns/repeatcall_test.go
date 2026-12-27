@@ -47,16 +47,42 @@ func TestRepeatGuard(t *testing.T) {
 	}
 }
 
-func TestRepeatGuardStopsChangingInputsForOneTool(t *testing.T) {
+func TestRepeatGuardLeavesChangingInputsForOneTool(t *testing.T) {
+	var g repeatGuard
+	for i := 0; i < sameToolCallMax*2; i++ {
+		if err := g.check([]ai.UIMessagePart{bashPart("drift"+strconv.Itoa(i), "echo "+strconv.Itoa(i), "result "+strconv.Itoa(i), 1)}); err != nil {
+			t.Fatalf("stopped at %d", i+1)
+		}
+	}
+	if g.repeated != 0 {
+		t.Fatalf("changing results counted as repeated: %d", g.repeated)
+	}
+}
+
+func TestRepeatGuardStopsChangingInputsWithRepeatedResults(t *testing.T) {
 	var g repeatGuard
 	for i := 0; i < sameToolCallMax-1; i++ {
-		if err := g.check([]ai.UIMessagePart{bashPart("drift"+strconv.Itoa(i), "echo "+strconv.Itoa(i), "result "+strconv.Itoa(i), 1)}); err != nil {
+		if err := g.check([]ai.UIMessagePart{bashPart("stable"+strconv.Itoa(i), "echo "+strconv.Itoa(i), "same "+strconv.Itoa(i%5), 1)}); err != nil {
 			t.Fatalf("stopped after %d", i+1)
 		}
 	}
-	err := g.check([]ai.UIMessagePart{bashPart("drift-last", "echo final", "result final", 1)})
+	err := g.check([]ai.UIMessagePart{bashPart("stable-last", "echo final", "same 0", 1)})
 	if err == nil || !strings.Contains(err.Message, "making Bash calls without making progress") {
 		t.Fatalf("%+v", err)
+	}
+}
+
+func TestRepeatGuardAllowsLongDistinctReadExploration(t *testing.T) {
+	var g repeatGuard
+	for i := 0; i < sameToolCallMax*2; i++ {
+		p := ai.UIMessagePart{
+			Type: "tool-Read", ToolCallID: "read" + strconv.Itoa(i), State: ai.ToolStateOutputAvailable,
+			Input:  map[string]any{"path": "file-" + strconv.Itoa(i) + ".ts"},
+			Output: map[string]any{"content": "content " + strconv.Itoa(i)},
+		}
+		if err := g.check([]ai.UIMessagePart{p}); err != nil {
+			t.Fatalf("read exploration stopped at %d: %v", i+1, err)
+		}
 	}
 }
 

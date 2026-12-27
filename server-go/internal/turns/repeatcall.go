@@ -1,6 +1,7 @@
 package turns
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"strings"
 
@@ -22,6 +23,10 @@ const repeatCallMax = 20
 // arguments on every iteration. This looser backstop stops a turn that spends
 // an entire budget on one tool without making progress.
 const sameToolCallMax = 100
+
+// The hard backstop needs repeated-result evidence too. A normal exploration
+// can use one tool for a long time when each result is different.
+const sameToolRepeatedResultMin = 64
 
 // Exact cycles are strong evidence after three repetitions. When inputs drift
 // but each cycle returns the same results, require eight cycles so ordinary
@@ -62,12 +67,14 @@ type repeatGuard struct {
 	run         int             // how many finished calls in a row had that key
 	lastTool    string          // the previous finished call's tool
 	sameToolRun int             // how many finished calls in a row used that tool
+	resultSet   map[[32]byte]struct{}
+	repeated    int // repeated results in the current same-tool run
 }
 
 type finishedCall struct {
 	tool   string
-	key    string
-	result string
+	key    [32]byte
+	result [32]byte
 }
 
 // check returns the turn's error once one exact call has repeated
@@ -88,7 +95,9 @@ func (g *repeatGuard) check(parts []ai.UIMessagePart) *nodebridge.TurnError {
 		g.seen[p.ToolCallID] = true
 		key := repeatCallKey(p)
 		tool := repeatCallTool(p)
-		g.finished = append(g.finished, finishedCall{tool: tool, key: key, result: repeatCallResult(p)})
+		result := repeatCallResult(p)
+		resultHash := repeatCallHash(result)
+		g.finished = append(g.finished, finishedCall{tool: tool, key: repeatCallHash(key), result: resultHash})
 		if len(g.finished) > crossToolHistoryMax {
 			g.finished = g.finished[1:]
 		}
@@ -99,13 +108,20 @@ func (g *repeatGuard) check(parts []ai.UIMessagePart) *nodebridge.TurnError {
 		}
 		if tool == g.lastTool {
 			g.sameToolRun++
+			if _, ok := g.resultSet[resultHash]; ok {
+				g.repeated++
+			} else {
+				g.resultSet[resultHash] = struct{}{}
+			}
 		} else {
 			g.lastTool, g.sameToolRun = tool, 1
+			g.resultSet = map[[32]byte]struct{}{resultHash: {}}
+			g.repeated = 0
 		}
 		if g.run >= repeatCallMax {
 			return repeatCallError(tool, repeatCallSameCall)
 		}
-		if g.sameToolRun >= sameToolCallMax {
+		if g.sameToolRun >= sameToolCallMax && g.repeated >= sameToolRepeatedResultMin {
 			return repeatCallError(tool, repeatCallSameTool)
 		}
 		if hasCrossToolCycle(g.finished) {
@@ -143,6 +159,8 @@ func repeatCallResult(p *ai.UIMessagePart) string {
 	}
 	return p.State + "\x00" + string(out)
 }
+
+func repeatCallHash(value string) [32]byte { return sha256.Sum256([]byte(value)) }
 
 // repeatCallKey is the call's tool, input and result, without the result's
 // timings (Bash's durationMs, a finishedAt), which differ on every run.
