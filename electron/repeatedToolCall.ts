@@ -72,11 +72,6 @@ function resultKeyOf(p: PartLike): string {
     return `${p.state}\0${out}`;
 }
 
-/** The call's tool, input and result, without result timings. */
-function keyOf(p: PartLike): string {
-    return `${toolOf(p)}\0${JSON.stringify(p.input ?? null)}\0${resultKeyOf(p)}`;
-}
-
 type FinishedCall = { tool: string; keyHash: string; resultHash: string };
 
 function hashKey(value: string): string {
@@ -117,7 +112,7 @@ function hasCrossToolCycle(calls: readonly FinishedCall[]): boolean {
 export function createRepeatedToolCallGuard(): { check(parts: readonly unknown[] | undefined): RepeatedToolCallError | null } {
     const seen = new Set<string>();
     const finishedCalls: FinishedCall[] = [];
-    let last = '';
+    let lastKeyHash = '';
     let run = 0;
     let lastTool = '';
     let sameToolRun = 0;
@@ -131,16 +126,19 @@ export function createRepeatedToolCallGuard(): { check(parts: readonly unknown[]
                 if (!isToolType(p?.type) || !p.toolCallId || (p.state !== 'output-available' && p.state !== 'output-error')) continue;
                 if (seen.has(p.toolCallId)) continue;
                 seen.add(p.toolCallId);
-                const key = keyOf(p);
                 const tool = toolOf(p);
+                const input = JSON.stringify(p.input ?? null);
                 const result = resultKeyOf(p);
-                const keyHash = hashKey(key);
+                const inputHash = hashKey(input);
                 const resultHash = hashKey(result);
+                // Compose the call key from fixed-size summaries so a large
+                // output never needs to be retained or joined into another key.
+                const keyHash = hashKey(`${tool}\0${inputHash}\0${resultHash}`);
                 finishedCalls.push({ tool, keyHash, resultHash });
                 if (finishedCalls.length > CROSS_TOOL_HISTORY_MAX) finishedCalls.shift();
-                if (key === last) run++;
+                if (keyHash === lastKeyHash) run++;
                 else {
-                    last = key;
+                    lastKeyHash = keyHash;
                     run = 1;
                 }
                 if (tool === lastTool) {

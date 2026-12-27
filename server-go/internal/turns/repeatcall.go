@@ -63,7 +63,7 @@ func repeatCallError(tool string, reason repeatCallReason) *nodebridge.TurnError
 type repeatGuard struct {
 	seen        map[string]bool // tool call IDs already counted
 	finished    []finishedCall  // bounded tail for multi-tool cycle detection
-	last        string          // the previous finished call's key
+	last        [32]byte        // hash of the previous finished call's key
 	run         int             // how many finished calls in a row had that key
 	lastTool    string          // the previous finished call's tool
 	sameToolRun int             // how many finished calls in a row used that tool
@@ -93,18 +93,22 @@ func (g *repeatGuard) check(parts []ai.UIMessagePart) *nodebridge.TurnError {
 			continue
 		}
 		g.seen[p.ToolCallID] = true
-		key := repeatCallKey(p)
 		tool := repeatCallTool(p)
+		in, _ := json.Marshal(p.Input)
 		result := repeatCallResult(p)
+		inputHash := repeatCallHash(string(in))
 		resultHash := repeatCallHash(result)
-		g.finished = append(g.finished, finishedCall{tool: tool, key: repeatCallHash(key), result: resultHash})
+		// Compose the call key from fixed-size summaries so a large output
+		// never needs to be retained or joined into another key.
+		keyHash := repeatCallHash(tool + "\x00" + string(inputHash[:]) + "\x00" + string(resultHash[:]))
+		g.finished = append(g.finished, finishedCall{tool: tool, key: keyHash, result: resultHash})
 		if len(g.finished) > crossToolHistoryMax {
 			g.finished = g.finished[1:]
 		}
-		if key == g.last {
+		if g.run > 0 && keyHash == g.last {
 			g.run++
 		} else {
-			g.last, g.run = key, 1
+			g.last, g.run = keyHash, 1
 		}
 		if tool == g.lastTool {
 			g.sameToolRun++
@@ -161,13 +165,6 @@ func repeatCallResult(p *ai.UIMessagePart) string {
 }
 
 func repeatCallHash(value string) [32]byte { return sha256.Sum256([]byte(value)) }
-
-// repeatCallKey is the call's tool, input and result, without the result's
-// timings (Bash's durationMs, a finishedAt), which differ on every run.
-func repeatCallKey(p *ai.UIMessagePart) string {
-	in, _ := json.Marshal(p.Input)
-	return repeatCallTool(p) + "\x00" + string(in) + "\x00" + repeatCallResult(p)
-}
 
 func hasDistinctTools(calls []finishedCall) bool {
 	seen := map[string]bool{}
