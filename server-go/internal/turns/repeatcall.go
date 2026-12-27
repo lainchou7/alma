@@ -11,31 +11,68 @@ import (
 // A model can get stuck issuing one tool call over and over: the same Bash
 // command, each time with a new call ID and the same successful result,
 // for hundreds of steps and across every auto-continue (Discord: Jerry, a
-// single rm run 290 times in a row). The guard stops the turn once the
-// same call with the same result has finished repeatCallMax times in a
-// row. Polling that sees its target change (a different output) is a new
-// call, so it is left alone. The count lives on the turn, so it carries
-// over auto-continue. Mirrored by electron/repeatedToolCall.ts.
+// single rm run 290 times in a row). It can also repeat a short multi-tool
+// cycle. The guard keeps exact repeats, same-tool drift, and stable-result
+// cycles separate so changing polling output and normal multi-tool work stay
+// live. The count lives on the turn, so it carries over auto-continue.
+// Mirrored by electron/repeatedToolCall.ts.
 const repeatCallMax = 20
+
+// A model can avoid the exact-call guard by changing a command or its
+// arguments on every iteration. This looser backstop stops a turn that spends
+// an entire budget on one tool without making progress.
+const sameToolCallMax = 100
+
+// Exact cycles are strong evidence after three repetitions. When inputs drift
+// but each cycle returns the same results, require eight cycles so ordinary
+// polling and repeated multi-step work have room to progress.
+const crossToolCycleMax = 8
+const crossToolCycleRepeats = 3
+const crossToolStableResultRepeats = 8
+const crossToolHistoryMax = crossToolCycleMax * crossToolStableResultRepeats * 2
 
 // repeatCallError is the error the turn fails with: no digits or network
 // words, so the retry shell never takes it for a transient error.
-func repeatCallError(tool string) *nodebridge.TurnError {
+type repeatCallReason string
+
+const (
+	repeatCallSameCall  repeatCallReason = "same-call"
+	repeatCallSameTool  repeatCallReason = "same-tool"
+	repeatCallCrossTool repeatCallReason = "cross-tool"
+)
+
+func repeatCallError(tool string, reason repeatCallReason) *nodebridge.TurnError {
+	message := "The model kept making the same " + tool + " call with the same result without moving on, so the reply was stopped. Tell it what to do differently, or pick another model."
+	if reason == repeatCallSameTool {
+		message = "The model kept making " + tool + " calls without making progress, so the reply was stopped. Tell it what to do differently, or pick another model."
+	} else if reason == repeatCallCrossTool {
+		message = "The model kept repeating a multi-tool sequence without making progress, so the reply was stopped. Tell it what to do differently, or pick another model."
+	}
 	return &nodebridge.TurnError{
-		Message: "The model kept making the same " + tool + " call with the same result without moving on, so the reply was stopped. Tell it what to do differently, or pick another model.",
+		Message: message,
 		Name:    "RepeatedToolCallError",
 	}
 }
 
 // repeatGuard watches a turn's finished tool calls, in order.
 type repeatGuard struct {
-	seen map[string]bool // tool call IDs already counted
-	last string          // the previous finished call's key
-	run  int             // how many finished calls in a row had that key
+	seen        map[string]bool // tool call IDs already counted
+	finished    []finishedCall  // bounded tail for multi-tool cycle detection
+	last        string          // the previous finished call's key
+	run         int             // how many finished calls in a row had that key
+	lastTool    string          // the previous finished call's tool
+	sameToolRun int             // how many finished calls in a row used that tool
 }
 
-// check returns the turn's error once one call has repeated repeatCallMax
-// times in a row.
+type finishedCall struct {
+	tool   string
+	key    string
+	result string
+}
+
+// check returns the turn's error once one exact call has repeated
+// repeatCallMax times in a row, one tool has consumed the looser backstop, or
+// a multi-tool cycle has repeated without changing results.
 func (g *repeatGuard) check(parts []ai.UIMessagePart) *nodebridge.TurnError {
 	for i := range parts {
 		p := &parts[i]
@@ -50,13 +87,29 @@ func (g *repeatGuard) check(parts []ai.UIMessagePart) *nodebridge.TurnError {
 		}
 		g.seen[p.ToolCallID] = true
 		key := repeatCallKey(p)
+		tool := repeatCallTool(p)
+		g.finished = append(g.finished, finishedCall{tool: tool, key: key, result: repeatCallResult(p)})
+		if len(g.finished) > crossToolHistoryMax {
+			g.finished = g.finished[1:]
+		}
 		if key == g.last {
 			g.run++
 		} else {
 			g.last, g.run = key, 1
 		}
+		if tool == g.lastTool {
+			g.sameToolRun++
+		} else {
+			g.lastTool, g.sameToolRun = tool, 1
+		}
 		if g.run >= repeatCallMax {
-			return repeatCallError(repeatCallTool(p))
+			return repeatCallError(tool, repeatCallSameCall)
+		}
+		if g.sameToolRun >= sameToolCallMax {
+			return repeatCallError(tool, repeatCallSameTool)
+		}
+		if hasCrossToolCycle(g.finished) {
+			return repeatCallError(tool, repeatCallCrossTool)
 		}
 	}
 	return nil
@@ -69,10 +122,8 @@ func repeatCallTool(p *ai.UIMessagePart) string {
 	return strings.TrimPrefix(p.Type, "tool-")
 }
 
-// repeatCallKey is the call's tool, input and result, without the result's
-// timings (Bash's durationMs, a finishedAt), which differ on every run.
-func repeatCallKey(p *ai.UIMessagePart) string {
-	in, _ := json.Marshal(p.Input)
+// repeatCallResult is the call's state and result, without timings.
+func repeatCallResult(p *ai.UIMessagePart) string {
 	var out []byte
 	if p.State == ai.ToolStateOutputError {
 		if p.ErrorText != nil {
@@ -90,5 +141,55 @@ func repeatCallKey(p *ai.UIMessagePart) string {
 			out, _ = json.Marshal(obj)
 		}
 	}
-	return repeatCallTool(p) + "\x00" + string(in) + "\x00" + p.State + "\x00" + string(out)
+	return p.State + "\x00" + string(out)
+}
+
+// repeatCallKey is the call's tool, input and result, without the result's
+// timings (Bash's durationMs, a finishedAt), which differ on every run.
+func repeatCallKey(p *ai.UIMessagePart) string {
+	in, _ := json.Marshal(p.Input)
+	return repeatCallTool(p) + "\x00" + string(in) + "\x00" + repeatCallResult(p)
+}
+
+func hasDistinctTools(calls []finishedCall) bool {
+	seen := map[string]bool{}
+	for _, call := range calls {
+		seen[call.tool] = true
+	}
+	return len(seen) > 1
+}
+
+// hasCrossToolCycle detects a repeated multi-tool sequence at the tail of a
+// turn. Exact call cycles need three repetitions. Cycles whose inputs drift
+// need eight repetitions with the same result at every position.
+func hasCrossToolCycle(calls []finishedCall) bool {
+	for _, repeats := range []int{crossToolCycleRepeats, crossToolStableResultRepeats} {
+		exact := repeats == crossToolCycleRepeats
+		maxPeriod := len(calls) / repeats
+		if maxPeriod > crossToolCycleMax {
+			maxPeriod = crossToolCycleMax
+		}
+		for period := 2; period <= maxPeriod; period++ {
+			start := len(calls) - period*repeats
+			base := calls[start : start+period]
+			if !hasDistinctTools(base) {
+				continue
+			}
+			matches := true
+			for repetition := 1; repetition < repeats && matches; repetition++ {
+				for offset := 0; offset < period; offset++ {
+					current := calls[start+repetition*period+offset]
+					expected := base[offset]
+					if current.tool != expected.tool || (exact && current.key != expected.key) || (!exact && current.result != expected.result) {
+						matches = false
+						break
+					}
+				}
+			}
+			if matches {
+				return true
+			}
+		}
+	}
+	return false
 }
